@@ -4,42 +4,78 @@
 use embassy_executor::Spawner;
 use embassy_rp::bind_interrupts;
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, USB};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, USB};
 use embassy_rp::usb;
-use embassy_time::Timer;
+use embassy_time::{Duration, Ticker, Timer};
 // use panic_probe as _;
 use panic_persist as _;
 
-use crate::bldc_motor::RpBldcMotor;
-use crate::encoder::{ENCODER_BITS, SpiEncoder};
-use crate::flash::RpFlash;
+use defmt_rtt as _;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use fixed::types::I16F16;
+use foc_simple::foc::{EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple};
+use foc_simple::{COMMAND_QUEUE_LEN, EVENT_QUEUE_LEN, FocCommand, FocEvent, SensorAngle};
+
+use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
+use crate::encoder::SpiEncoder;
 
 mod bldc_motor;
 mod encoder;
-mod flash;
 
-generate_bldc_driver_tasks!(
-    gimbal_motor,
-    crate::encoder::SpiEncoder,
-    crate::bldc_motor::RpBldcMotor,
-    crate::flash::RpFlash,
-    crate::encoder::ENCODER_BITS,
-    crate::flash::RpFlash::BUFFER_LEN,
-    2200,
-);
+// foc_simple tasks, put here instead of our macro
+
+struct FocState {
+    foc: FocSimple<RpBldcMotor>,
+    encoder: SpiEncoder,
+}
+
+static FOC: Mutex<CriticalSectionRawMutex, Option<FocState>> = Mutex::new(None);
+
+// Loop task that periodically reads the angles, writes PWM
+#[embassy_executor::task]
+async fn foc_loop_task() {
+    let mut div: u8 = 0;
+    loop {
+        wait_pwm_sync().await; // 25 kHz
+        div = (div + 1) % 5; // decimate 5:1 -> 5 kHz
+        if div != 0 {
+            continue;
+        }
+
+        let mut guard = FOC.lock().await;
+        if let Some(state) = guard.as_mut() {
+            if let Ok(angle) = state.encoder.get_angle() {
+                state.foc.update_angle_from_sensor(angle);
+            }
+            let _ = state.foc.update_foc();
+        }
+    }
+}
+
+// Task that updates the velocity estimations and back EMF compensation
+#[embassy_executor::task]
+async fn foc_100hz_task() {
+    let mut ticker = Ticker::every(Duration::from_millis(10));
+    loop {
+        ticker.next().await;
+        let mut guard = FOC.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.foc.update_100hz();
+            state.foc.handle_command_queue();
+        }
+    }
+}
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => usb::InterruptHandler<USB>;
-    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>, embassy_rp::dma::InterruptHandler<DMA_CH1>, embassy_rp::dma::InterruptHandler<DMA_CH2>;
+    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>, embassy_rp::dma::InterruptHandler<DMA_CH1>;
 });
 
 #[embassy_executor::task]
 async fn logger_task(driver: usb::Driver<'static, USB>) {
     embassy_usb_logger::run!(1024, log::LevelFilter::Info, driver);
 }
-
-const TELEMETRY_FREQUENCY: u32 = 100;
-const TELEMETRY_DURATION_US: u64 = 8_000_000;
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) -> ! {
@@ -76,8 +112,6 @@ async fn main(spawner: Spawner) -> ! {
         }
     }
 
-    let flash = RpFlash::new(p.FLASH, p.DMA_CH2, Irqs);
-
     let motor = RpBldcMotor::new(
         p.PIN_6,
         p.PIN_7,
@@ -95,50 +129,45 @@ async fn main(spawner: Spawner) -> ! {
 
     log::info!("Setup done");
 
-    gimbal_motor::run_bldc_driver_loop(spawner, motor, encoder, 40);
+    // Create foc_simple channels
 
-    let telemetry_end =
-        gimbal_motor::run_telemetry(spawner, flash, TELEMETRY_FREQUENCY, TELEMETRY_DURATION_US);
+    let (_cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
+    let (evt_tx, _evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
+
+    let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.25);
+    foc_pwm.set_modulation(EModulation::SpaceVector);
+
+    let mut foc = FocSimple::new(cmd_rx, evt_tx, foc_pwm);
+    foc.set_nr_poles(7);
+    foc.set_inner_loop_hz(5_000);
+    foc.set_enabled(true);
+    foc.set_foc_mode(EFocMode::Calibration(None));
+
+    *FOC.lock().await = Some(FocState { foc, encoder });
+    spawner.spawn(foc_loop_task().unwrap());
+    spawner.spawn(foc_100hz_task().unwrap());
+
+    // Waiting calibration finish
+    loop {
+        Timer::after_millis(20).await;
+        let guard = FOC.lock().await;
+        if guard.as_ref().is_some_and(|s| s.foc.is_idle()) {
+            break;
+        }
+    }
+    log::info!("Calibration complete");
+
+    {
+        let mut guard = FOC.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.foc.set_foc_mode(EFocMode::Torque);
+            state.foc.set_target(I16F16::from_num(0.15));
+        }
+    }
 
     log::info!("Everything run");
 
-    led.set_low();
-    gimbal_motor::set_torque(20_000);
-    Timer::after_secs(1).await;
-
-    led.set_high();
-    gimbal_motor::set_torque(0);
-    Timer::after_secs(1).await;
-
-    led.set_low();
-    gimbal_motor::set_torque(-20_000);
-    Timer::after_secs(1).await;
-
-    led.set_high();
-    gimbal_motor::set_torque(0);
-    Timer::after_secs(1).await;
-
-    led.set_low();
-    gimbal_motor::set_torque(100_000);
-    Timer::after_secs(1).await;
-
-    led.set_high();
-    gimbal_motor::set_torque(0);
-    Timer::after_secs(1).await;
-
-    led.set_low();
-    gimbal_motor::set_torque(-100_000);
-    Timer::after_secs(1).await;
-
-    led.set_high();
-    gimbal_motor::set_torque(0);
-
-    telemetry_end.wait().await;
-    led.set_low();
-
     loop {
-        log::info!("Telemetry end");
-
         Timer::after_secs(1).await;
     }
 }
