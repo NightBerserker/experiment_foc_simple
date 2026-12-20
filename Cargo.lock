@@ -321,6 +321,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "defmt-rtt"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "214e79c85b13a733762150567c988c580cbf1ecdc07805a0478fe8ca2c8380c7"
+dependencies = [
+ "critical-section",
+ "defmt",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -681,6 +691,7 @@ version = "0.1.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
+ "defmt-rtt",
  "embassy-executor",
  "embassy-rp",
  "embassy-sync",
@@ -698,6 +709,7 @@ dependencies = [
  "heapless",
  "log",
  "panic-persist",
+ "rtic-sync",
  "zerocopy",
 ]
 
