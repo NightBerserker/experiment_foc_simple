@@ -14,11 +14,14 @@ use defmt_rtt as _;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use fixed::types::I16F16;
-use foc_simple::foc::{EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple};
+use foc_simple::foc::{
+    ECurrentMode, EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple,
+};
 use foc_simple::{COMMAND_QUEUE_LEN, EVENT_QUEUE_LEN, FocCommand, FocEvent, SensorAngle};
 
 use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
 use crate::encoder::SpiEncoder;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 mod bldc_motor;
 mod encoder;
@@ -45,8 +48,11 @@ async fn foc_loop_task() {
 
         let mut guard = FOC.lock().await;
         if let Some(state) = guard.as_mut() {
-            if let Ok(angle) = state.encoder.get_angle() {
-                state.foc.update_angle_from_sensor(angle);
+            match state.encoder.get_angle() {
+                Ok(angle) => state.foc.update_angle_from_sensor(angle),
+                Err(_) => {
+                    ENC_ERRS.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let _ = state.foc.update_foc();
         }
@@ -66,6 +72,8 @@ async fn foc_100hz_task() {
         }
     }
 }
+
+static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => usb::InterruptHandler<USB>;
@@ -134,7 +142,7 @@ async fn main(spawner: Spawner) -> ! {
     let (_cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
     let (evt_tx, _evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
 
-    let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.25);
+    let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.6);
     foc_pwm.set_modulation(EModulation::SpaceVector);
 
     let mut foc = FocSimple::new(cmd_rx, evt_tx, foc_pwm);
@@ -160,14 +168,31 @@ async fn main(spawner: Spawner) -> ! {
     {
         let mut guard = FOC.lock().await;
         if let Some(state) = guard.as_mut() {
+            // state.foc.set_current_mode(ECurrentMode::BackEmfModel);
+            // state.foc.set_back_emf_factor(I16F16::from_num(1));
+            state.foc.set_velocity_limit(I16F16::from_num(25)); // 1500 RPM set as max velocity
             state.foc.set_foc_mode(EFocMode::Torque);
-            state.foc.set_target(I16F16::from_num(0.15));
+            state.foc.set_target(I16F16::from_num(0.4));
         }
     }
 
     log::info!("Everything run");
 
     loop {
+        {
+            let guard = FOC.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let vel: f32 = state.foc.get_velocity().to_num();
+                let pos: f32 = state.foc.get_position_act().get_angle().to_num();
+                let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
+                log::info!(
+                    "Vel: {:.2} rev/s | Pos: {:.2} rad | EncErrs: {}",
+                    vel,
+                    pos,
+                    errs
+                );
+            }
+        }
         Timer::after_secs(1).await;
     }
 }

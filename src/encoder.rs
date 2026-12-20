@@ -69,8 +69,7 @@ impl SensorAngle for SpiEncoder {
 
         // Read 14 most significant bits, invert the angle and turn into [0, ... 1] turns, shifting to avoid overflows
         let angle_raw = raw_word & 0x3FFF;
-        let inv_raw = (16384 - angle_raw as i32) & 0x3FFF;
-        let turns = I16F16::from_bits(inv_raw << 2);
+        let turns = I16F16::from_bits((angle_raw as i32) << 2);
 
         // Radians conversion
         Ok(turns * I16F16::TAU)
