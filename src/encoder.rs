@@ -1,11 +1,11 @@
-use bldc_driver_hal::{Encoder, EncoderData, IntAngle};
-
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIN_2, PIN_3, PIN_4, PIN_5, SPI0};
 use embassy_rp::{Peri, dma, interrupt};
 
 use embassy_rp::spi::{Async, Config, Spi};
 use embassy_time::Instant;
+use fixed::types::I16F16;
+use foc_simple::{EFocSimpleError, Result, SensorAngle};
 
 /// AS5048A Spi Magnetic encoder
 pub struct SpiEncoder {
@@ -45,35 +45,34 @@ impl SpiEncoder {
     }
 }
 
-// encoder precision fixed to 14 bits
-pub const ENCODER_BITS: usize = 14;
-
-const ENCODER_OFFSET: IntAngle<ENCODER_BITS> = IntAngle::from_raw(158);
-
-impl Encoder<ENCODER_BITS> for SpiEncoder {
-    const ENCODER_FREQUENCY_HZ: u32 = 100_000;
-
-    fn read_value_blocking(&mut self) -> EncoderData<ENCODER_BITS> {
-        // let start = Instant::now();
-
+// foc_simple rewrite specific
+impl SensorAngle for SpiEncoder {
+    fn get_angle(&mut self) -> Result<I16F16> {
         let buf_tx = [0xffu8; 2];
         let mut buf_rx = [0xffu8; 2];
         // electrical_angle += angle_step;
         self.cs.set_low();
-        let _ = self.spi.blocking_transfer(&mut buf_rx, &buf_tx);
+        let res = self.spi.blocking_transfer(&mut buf_rx, &buf_tx);
         self.cs.set_high();
 
-        let _parity = (buf_rx[0] & 0x80) >> 7;
-        let _error = (buf_rx[0] & 0x40) >> 6;
+        res.map_err(|_| EFocSimpleError::AngleSensorError)?;
 
-        let angle_raw = ((buf_rx[0] & 0x3f) as u16) << 8 | (buf_rx[1] as u16);
-        // let angle: f32 = angle_raw as f32 / 16383.0 * 360.0;
-
-        // let end = Instant::now();
-
-        EncoderData {
-            angle: -IntAngle::from_raw(angle_raw as i32) - ENCODER_OFFSET,
-            timestamp: Instant::now().as_micros(),
+        let raw_word = u16::from_be_bytes(buf_rx);
+        if raw_word.count_ones() % 2 != 0 {
+            return Err(EFocSimpleError::DataError);
         }
+
+        let error = (buf_rx[0] & 0x40) != 0;
+        if error {
+            return Err(EFocSimpleError::AngleSensorError);
+        }
+
+        // Read 14 most significant bits, invert the angle and turn into [0, ... 1] turns, shifting to avoid overflows
+        let angle_raw = raw_word & 0x3FFF;
+        let inv_raw = (16384 - angle_raw as i32) & 0x3FFF;
+        let turns = I16F16::from_bits(inv_raw << 2);
+
+        // Radians conversion
+        Ok(turns * I16F16::TAU)
     }
 }
