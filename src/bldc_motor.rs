@@ -1,5 +1,3 @@
-use super::encoder::ENCODER_BITS;
-use bldc_driver_hal::BldcMotor;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::interrupt::InterruptExt;
 use embassy_rp::peripherals::{PIN_6, PIN_7, PIN_8, PIN_9, PWM_SLICE3, PWM_SLICE4};
@@ -9,6 +7,10 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use fixed::FixedU16;
 use fixed::types::extra::U4;
+
+// Rewrite
+use foc_simple::foc::PwmDriver;
+use foc_simple::{EFocSimpleError, Result};
 
 static PWM_SYNC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -32,7 +34,8 @@ fn PWM_IRQ_WRAP_0() {
 pub struct RpBldcMotor {
     pwm_ab: Pwm<'static>,
     pwm_c: Pwm<'static>,
-    _en: Output<'static>,
+    // Renamed from _en
+    en: Output<'static>,
 }
 
 impl RpBldcMotor {
@@ -47,7 +50,7 @@ impl RpBldcMotor {
         slice_3: Peri<'static, PWM_SLICE3>,
         slice_4: Peri<'static, PWM_SLICE4>,
     ) -> Self {
-        let _en = Output::new(pin_9, Level::High);
+        let en = Output::new(pin_9, Level::Low);
 
         let mut config = Config::default();
         config.phase_correct = true;
@@ -69,41 +72,40 @@ impl RpBldcMotor {
             cortex_m::peripheral::NVIC::unmask(pac::Interrupt::PWM_IRQ_WRAP_0);
         }
 
-        Self { pwm_ab, pwm_c, _en }
+        Self { pwm_ab, pwm_c, en }
     }
 }
 
-impl BldcMotor<ENCODER_BITS> for RpBldcMotor {
-    const PHASE_RESISTANCE: i32 = 5_600;
-    const Q_AXIS_INDUCTANCE: i32 = 55; // 460;
-    const POLE_PAIRS: i32 = 7;
-    const BACK_EMF_COEFFICIENT: i32 = 6; // 47;
-    const TORQUE_COEFFICIENT: i32 = 70;
-    const MAX_VOLTAGE: i32 = 12_000;
-    const MAX_CURRENT: i32 = 3_000;
+// foc_simple rewrite
+impl PwmDriver for RpBldcMotor {
+    fn set_pwm(&mut self, duty_cycles: [u16; 3]) -> Result<()> {
+        let [a, b, c] = duty_cycles;
+        let top = Self::PWM_TOP as u16;
 
-    const PWM_TOP: u32 = RpBldcMotor::PWM_TOP;
-    const PWM_FREQ: u32 = RpBldcMotor::PWM_FREQ;
-
-    fn set_pwm(&mut self, a: u32, b: u32, c: u32) {
         let (pwm_a, pwm_b) = self.pwm_ab.split_by_ref();
-        let mut pwm_a = pwm_a.unwrap();
-        let mut pwm_b = pwm_b.unwrap();
+        let mut pwm_a = pwm_a.ok_or(EFocSimpleError::Error)?;
+        let mut pwm_b = pwm_b.ok_or(EFocSimpleError::Error)?;
 
         pwm_a
-            .set_duty_cycle(a.clamp(0, Self::PWM_TOP) as u16)
-            .unwrap();
+            .set_duty_cycle(a.min(top))
+            .map_err(|_| EFocSimpleError::Error)?;
         pwm_b
-            .set_duty_cycle(b.clamp(0, Self::PWM_TOP) as u16)
-            .unwrap();
+            .set_duty_cycle(b.min(top))
+            .map_err(|_| EFocSimpleError::Error)?;
         self.pwm_c
-            .set_duty_cycle(c.clamp(0, Self::PWM_TOP) as u16)
-            .unwrap();
+            .set_duty_cycle(c.min(top))
+            .map_err(|_| EFocSimpleError::Error)?;
 
         log::debug!("a b c : {a} {b} {c}");
+        Ok(())
     }
 
-    fn wake_to_set_pwm(&self) -> impl Future<Output = ()> + Send {
-        PWM_SYNC.wait()
+    fn set_enabled(&mut self, enabled: bool) {
+        self.en
+            .set_level(if enabled { Level::High } else { Level::Low });
     }
+}
+
+pub async fn wait_pwm_sync() {
+    PWM_SYNC.wait().await;
 }
