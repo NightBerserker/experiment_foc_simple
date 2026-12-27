@@ -84,7 +84,6 @@ pub struct FocSimple<D: PwmDriver> {
   cal_target_rot: i32,
   cal_offset_ref: I16F16,
   cal_offset_delta_sum: I16F16,
-  cal_dir: i32,
 }
 
 #[derive(Debug)]
@@ -171,7 +170,6 @@ where
       cal_target_rot: 2,
       cal_offset_ref: I16F16::ZERO,
       cal_offset_delta_sum: I16F16::ZERO,
-      cal_dir: 1,
     }
   }
 
@@ -344,7 +342,6 @@ where
         self.cal_sample_idx = 0;
         self.cal_settle_ticks = 0;
         self.cal_target_rot = 2;
-        self.cal_dir = 1;
       }
       ECalibrateState::FindDirection => {
         // state end condition after exact 1 electrical turn
@@ -371,42 +368,20 @@ where
           self.shaft_position_req.inc((I6F26::ONE * 10) / self.inner_loop_hz);
         }
       }
-      // ECalibrateState::FindOffset => {
-      //   // state end condition after exact 2 electrical turns + 3/4 TAU
-      //   if req.rotations > 2 && req.angle > 3 * I16F16::FRAC_TAU_4 {
-      // //     // determin electrical offset with current offset == 0
-      // //     let mut offset = I16F16::from_num(self.shaft_position_act.get_angle()) * (self.nr_poles as i32);
-      // //     // normalize to 0 .. TAU
-      // //     while offset > I16F16::TAU {
-      // //       offset -= I16F16::TAU;
-      // //     }
-      // //     self.electrical_offset = offset;
-      // //     self.calibration_state = ECalibrateState::ReturnToStart;
-      // //     //info!("Electrical offset:{}", self.electrical_offset);
-      // //   } else {
-      // //     // rotate with 10 rad/sec positive
-      // //     self.shaft_position_req.inc((I6F26::ONE * 10) / self.inner_loop_hz);
-      // //   }
-      // }
       ECalibrateState::MovetoHold => {
         // Initialize a 270 degrees rotation (0 degrees electrical), since vq leads from 90 degrees
         let hold_angle = I6F26::from_num(3 * I16F16::FRAC_TAU_4);
 
         // Check that the loop has reached the required target rotation, otherwise rotate more
-        let reached = if self.cal_dir > 0 {
-          req.rotations > self.cal_target_rot || (req.rotations == self.cal_target_rot && req.angle >= hold_angle)
-        } else {
-          req.rotations < self.cal_target_rot || (req.rotations == self.cal_target_rot && req.angle <= hold_angle)
-        };
+        let reached =
+          { req.rotations > self.cal_target_rot || (req.rotations == self.cal_target_rot && req.angle >= hold_angle) };
 
         if reached {
           self.shaft_position_req.set_shaft(self.cal_target_rot, hold_angle);
           self.cal_settle_ticks = 0;
           self.calibration_state = ECalibrateState::SettleandSample;
         } else {
-          self
-            .shaft_position_req
-            .inc((I6F26::ONE * 10 * self.cal_dir) / self.inner_loop_hz);
+          self.shaft_position_req.inc((I6F26::ONE * 10) / self.inner_loop_hz);
         }
       }
       ECalibrateState::SettleandSample => {
@@ -439,19 +414,11 @@ where
           }
 
           // Compute average through the deltas
-          // Compute average through the deltas (CW + CCW passes)
           self.cal_sample_idx += 1;
           let poles = self.nr_poles.max(1);
-          let total_samples = poles * 2;
+          let total_samples = poles;
           if self.cal_sample_idx < poles {
             self.cal_target_rot += 1;
-            self.calibration_state = ECalibrateState::MovetoHold;
-          } else if self.cal_sample_idx == poles {
-            self.cal_dir = -1;
-            self.cal_target_rot -= 1;
-            self.calibration_state = ECalibrateState::MovetoHold;
-          } else if self.cal_sample_idx < total_samples {
-            self.cal_target_rot -= 1;
             self.calibration_state = ECalibrateState::MovetoHold;
           } else {
             let mut avg = self.cal_offset_ref + (self.cal_offset_delta_sum / (total_samples as i32));
