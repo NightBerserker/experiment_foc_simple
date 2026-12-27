@@ -3,6 +3,7 @@
 
 use embassy_executor::Spawner;
 use embassy_rp::bind_interrupts;
+use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, USB};
 use embassy_rp::usb;
@@ -15,15 +16,17 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use fixed::types::I16F16;
 use foc_simple::foc::{
-    CalParams, ECurrentMode, EDir, EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple,
+    ECurrentMode, EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple,
 };
 use foc_simple::{COMMAND_QUEUE_LEN, EVENT_QUEUE_LEN, FocCommand, FocEvent, SensorAngle};
 
 use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
+use crate::cal_storage::Config;
 use crate::encoder::SpiEncoder;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod bldc_motor;
+mod cal_storage;
 mod encoder;
 
 // foc_simple tasks, put here instead of our macro
@@ -139,6 +142,8 @@ async fn main(spawner: Spawner) -> ! {
 
     // Create foc_simple channels
 
+    let mut flash = Flash::<_, Blocking, { cal_storage::FLASH_SIZE }>::new_blocking(p.FLASH);
+
     let (mut cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
     let (evt_tx, mut evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
 
@@ -150,10 +155,6 @@ async fn main(spawner: Spawner) -> ! {
     foc.set_inner_loop_hz(12_500);
     foc.set_enabled(true);
     foc.set_foc_mode(EFocMode::Calibration(None));
-    // foc.set_foc_mode(EFocMode::Calibration(Some(CalParams::new(
-    //     EDir::Cw,
-    //     I16F16::from_num(1.4),
-    // ))));
     foc.set_target(I16F16::from_num(1));
 
     *FOC.lock().await = Some(FocState { foc, encoder });
@@ -170,13 +171,24 @@ async fn main(spawner: Spawner) -> ! {
     }
     log::info!("Calibration complete");
 
-    // Read calibrated electrical_offset from register 0x4C via CDNET
+    // Read calibrated electrical_offset from register 0x4C via CDNET and save to flash
     let read_offset = FocCommand::new(&[0x00, 0x20, 6, 0x40, 5, 0, 0x4C, 1, 4]);
     if cmd_tx.try_send(read_offset).is_ok()
         && let Ok(evt) = evt_rx.recv().await
     {
         let offset_rad = f32::from_le_bytes([evt[6], evt[7], evt[8], evt[9]]);
         log::info!("Calibrated electrical_offset: {:.4} rad", offset_rad);
+
+        let mut guard = FOC.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.foc.set_enabled(false);
+            Config {
+                electrical_offset: I16F16::from_num(offset_rad),
+            }
+            .save(&mut flash);
+            state.foc.set_enabled(true);
+        }
+        log::info!("Saved electrical_offset to flash");
     }
 
     let mut target = 0.5_f32;
