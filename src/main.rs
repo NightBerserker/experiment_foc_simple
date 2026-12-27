@@ -41,7 +41,7 @@ async fn foc_loop_task() {
     let mut div: u8 = 0;
     loop {
         wait_pwm_sync().await; // 25 kHz
-        div = (div + 1) % 5; // decimate 5:1 -> 5 kHz
+        div = (div + 1) % 2; // 2:1 -> 12.5 kHz
         if div != 0 {
             continue;
         }
@@ -147,9 +147,13 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut foc = FocSimple::new(cmd_rx, evt_tx, foc_pwm);
     foc.set_nr_poles(7);
-    foc.set_inner_loop_hz(10_000);
+    foc.set_inner_loop_hz(12_500);
     foc.set_enabled(true);
     foc.set_foc_mode(EFocMode::Calibration(None));
+    // foc.set_foc_mode(EFocMode::Calibration(Some(CalParams::new(
+    //     EDir::Cw,
+    //     I16F16::from_num(1.4),
+    // ))));
     foc.set_target(I16F16::from_num(1));
 
     *FOC.lock().await = Some(FocState { foc, encoder });
@@ -176,6 +180,8 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     let mut target = 0.5_f32;
+    // VELOCITY MODE
+    // let mut target = 5.0_f32;
     {
         let mut guard = FOC.lock().await;
         if let Some(state) = guard.as_mut() {
@@ -183,6 +189,7 @@ async fn main(spawner: Spawner) -> ! {
             state.foc.set_back_emf_factor(I16F16::from_num(3));
             state.foc.set_velocity_limit(I16F16::from_num(25)); // 1500 RPM set as max velocity
             state.foc.set_foc_mode(EFocMode::Torque);
+            // state.foc.set_foc_mode(EFocMode::Velocity(true));
             state.foc.set_target(I16F16::from_num(target));
         }
     }
@@ -223,6 +230,7 @@ async fn main(spawner: Spawner) -> ! {
             let mut guard = FOC.lock().await;
             if let Some(state) = guard.as_mut() {
                 state.foc.set_foc_mode(EFocMode::Torque);
+                // state.foc.set_foc_mode(EFocMode::Velocity(true));
                 state.foc.set_target(I16F16::from_num(target));
             }
         }
