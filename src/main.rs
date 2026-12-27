@@ -142,17 +142,15 @@ async fn main(spawner: Spawner) -> ! {
     let (mut cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
     let (evt_tx, mut evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
 
-    let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.6);
+    let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.7);
     foc_pwm.set_modulation(EModulation::SpaceVector);
 
     let mut foc = FocSimple::new(cmd_rx, evt_tx, foc_pwm);
     foc.set_nr_poles(7);
-    foc.set_inner_loop_hz(5_000);
+    foc.set_inner_loop_hz(10_000);
     foc.set_enabled(true);
-    foc.set_foc_mode(EFocMode::Calibration(Some(CalParams::new(
-        EDir::Cw,
-        I16F16::from_num(1.80),
-    ))));
+    foc.set_foc_mode(EFocMode::Calibration(None));
+    foc.set_target(I16F16::from_num(1));
 
     *FOC.lock().await = Some(FocState { foc, encoder });
     spawner.spawn(foc_loop_task().unwrap());
@@ -177,7 +175,7 @@ async fn main(spawner: Spawner) -> ! {
         log::info!("Calibrated electrical_offset: {:.4} rad", offset_rad);
     }
 
-    let mut target = 0.6_f32;
+    let mut target = 0.5_f32;
     {
         let mut guard = FOC.lock().await;
         if let Some(state) = guard.as_mut() {

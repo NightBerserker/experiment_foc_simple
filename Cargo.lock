@@ -750,8 +750,6 @@ dependencies = [
 [[package]]
 name = "foc-simple"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bde57af44af91455c62000280ce79decb05267ea74e3dfbb6b0e93ee6d5471e1"
 dependencies = [
  "cordic",
  "crc16",
