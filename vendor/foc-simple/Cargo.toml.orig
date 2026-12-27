@@ -1,0 +1,35 @@
+[package]
+authors = ["asmeenk12@gmail.com"]
+categories = [
+  "embedded",
+  "science::robotics",
+  "no-std",
+  "no-std::no-alloc",
+]
+description = "A simple and easy to use implementation of the Field Oriented Control (foc) for brushless motors."
+edition = "2024"
+keywords = ["foc", "bldc", "motor", "vector-control", "rtic"]
+license = "MIT OR Apache-2.0"
+name = "foc-simple"
+repository = "https://github.com/smeenka/foc-simple"
+version = "0.2.1"
+
+[dependencies]
+cordic = "0.1.5"
+embedded-hal = "1.0"
+fixed = "1.31"
+foc = "0.3.0"
+heapless = {version = "0.9", default-features = false}
+defmt     = {version ="1.1"}
+crc16 = "0.4"
+rtic-sync = {version = "1.5", features = []}
+
+[profile.release]
+# disable lto optimization
+debug = 2
+lto = true
+
+[profile.dev]
+opt-level = "s"
+
+

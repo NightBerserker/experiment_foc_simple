@@ -51,4 +51,4 @@ defmt-rtt = "1.3"
 # Link to foc_simple patch
 
 [patch.crates-io]
-foc-simple = { path = "../foc-simple" }
+foc-simple = { path = "vendor/foc-simple" }
