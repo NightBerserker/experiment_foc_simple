@@ -12,6 +12,7 @@ use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, FLASH, USB};
 use embassy_rp::usb;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Ticker, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
@@ -48,6 +49,8 @@ static FLASH_STORE: Mutex<
 > = Mutex::new(None);
 static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
 static STREAM_TELEMETRY: AtomicBool = AtomicBool::new(false);
+static CMD_QUEUE: Channel<CriticalSectionRawMutex, HostCommand, 8> = Channel::new();
+static RESP_QUEUE: Channel<CriticalSectionRawMutex, DeviceResponse, 8> = Channel::new();
 
 // Loop task that periodically reads the angle and updates PWM
 #[embassy_executor::task]
@@ -104,47 +107,59 @@ async fn write_usb_bytes<'d>(
     Ok(())
 }
 
+/// Receives typed commands from any transport (USB now, RP2040 UART later),
+/// executes them against `FOC` / `FLASH_STORE`, and sends the response back.
+#[embassy_executor::task]
+async fn command_task() -> ! {
+    loop {
+        let cmd = CMD_QUEUE.receive().await;
+
+        let resp = {
+            let mut guard = FOC.lock().await;
+            let Some(state) = guard.as_mut() else {
+                RESP_QUEUE.send(DeviceResponse::Err(CmdError::NotReady)).await;
+                continue;
+            };
+
+            let mut flash_guard = FLASH_STORE.lock().await;
+            let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
+            apply_command(&mut state.foc, cmd, errs, |offset| {
+                let flash = flash_guard.as_mut().ok_or(CmdError::NotReady)?;
+                StoredConfig {
+                    electrical_offset: offset,
+                }
+                .save(flash);
+                log::info!(
+                    "Saved electrical_offset to flash: {:.4} rad",
+                    offset.to_num::<f32>()
+                );
+                Ok(())
+            })
+        };
+
+        if !matches!(resp, DeviceResponse::Err(_)) {
+            match cmd {
+                HostCommand::SetTorque(_) | HostCommand::SetTarget(_) => {
+                    STREAM_TELEMETRY.store(true, Ordering::Relaxed);
+                }
+                HostCommand::SetMode(Mode::Idle) | HostCommand::SetEnabled(false) => {
+                    STREAM_TELEMETRY.store(false, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+
+        RESP_QUEUE.send(resp).await;
+    }
+}
+
 async fn handle_command_line(line: &[u8]) -> DeviceResponse {
     let cmd = match decode_command(line) {
         Ok(c) => c,
         Err(e) => return DeviceResponse::Err(e),
     };
-
-    let resp = {
-        let mut guard = FOC.lock().await;
-        let Some(state) = guard.as_mut() else {
-            return DeviceResponse::Err(CmdError::NotReady);
-        };
-
-        let mut flash_guard = FLASH_STORE.lock().await;
-        let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
-        apply_command(&mut state.foc, cmd, errs, |offset| {
-            let flash = flash_guard.as_mut().ok_or(CmdError::NotReady)?;
-            StoredConfig {
-                electrical_offset: offset,
-            }
-            .save(flash);
-            log::info!(
-                "Saved electrical_offset to flash: {:.4} rad",
-                offset.to_num::<f32>()
-            );
-            Ok(())
-        })
-    };
-
-    if !matches!(resp, DeviceResponse::Err(_)) {
-        match cmd {
-            HostCommand::SetTorque(_) | HostCommand::SetTarget(_) => {
-                STREAM_TELEMETRY.store(true, Ordering::Relaxed);
-            }
-            HostCommand::SetMode(Mode::Idle) | HostCommand::SetEnabled(false) => {
-                STREAM_TELEMETRY.store(false, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-
-    resp
+    CMD_QUEUE.send(cmd).await;
+    RESP_QUEUE.receive().await
 }
 
 /// Composite Dual USB CDC task:
@@ -330,6 +345,7 @@ async fn main(spawner: Spawner) -> ! {
 
     spawner.spawn(foc_loop_task().unwrap());
     spawner.spawn(foc_100hz_task().unwrap());
+    spawner.spawn(command_task().unwrap());
 
     log::info!("Ready for JSON commands on /dev/ttyACM1");
 
