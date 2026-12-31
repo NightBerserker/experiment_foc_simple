@@ -221,6 +221,9 @@ where
   pub fn get_velocity(&self) -> I16F16 {
     self.velocity
   }
+  pub fn get_electrical_offset(&self) -> I16F16 {
+    self.electrical_offset
+  }
   pub fn get_position_act(&self) -> &ShaftPosition {
     &self.shaft_position_act
   }

@@ -1,35 +1,40 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use defmt_rtt as _;
 use embassy_executor::Spawner;
+use embassy_futures::join::join3;
 use embassy_rp::bind_interrupts;
 use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, USB};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, FLASH, USB};
 use embassy_rp::usb;
-use embassy_time::{Duration, Ticker, Timer};
-// use panic_probe as _;
-use panic_persist as _;
-
-use defmt_rtt as _;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+use embassy_time::{Duration, Ticker, Timer};
+use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
+use embassy_usb::driver::EndpointError;
+use embassy_usb::{Builder, Config as UsbConfig};
 use fixed::types::I16F16;
 use foc_simple::foc::{
-    ECurrentMode, EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple,
+    CalParams, EDir, EFocMode, EModulation, foc_pwm::FocPwm, foc_simple::FocSimple,
 };
 use foc_simple::{COMMAND_QUEUE_LEN, EVENT_QUEUE_LEN, FocCommand, FocEvent, SensorAngle};
+use panic_persist as _;
 
 use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
-use crate::cal_storage::Config;
+use crate::cal_storage::Config as StoredConfig;
 use crate::encoder::SpiEncoder;
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::protocol::{
+    CmdError, DeviceResponse, HostCommand, apply_command, decode_command, encode_response,
+};
 
 mod bldc_motor;
 mod cal_storage;
 mod encoder;
-
-// foc_simple tasks, put here instead of our macro
+mod protocol;
 
 struct FocState {
     foc: FocSimple<RpBldcMotor>,
@@ -37,8 +42,13 @@ struct FocState {
 }
 
 static FOC: Mutex<CriticalSectionRawMutex, Option<FocState>> = Mutex::new(None);
+static FLASH_STORE: Mutex<
+    CriticalSectionRawMutex,
+    Option<Flash<'static, FLASH, Blocking, { cal_storage::FLASH_SIZE }>>,
+> = Mutex::new(None);
+static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
 
-// Loop task that periodically reads the angles, writes PWM
+// Loop task that periodically reads the angle and updates PWM
 #[embassy_executor::task]
 async fn foc_loop_task() {
     let mut div: u8 = 0;
@@ -62,7 +72,7 @@ async fn foc_loop_task() {
     }
 }
 
-// Task that updates the velocity estimations and back EMF compensation
+// Task that updates velocity estimation and back-EMF compensation
 #[embassy_executor::task]
 async fn foc_100hz_task() {
     let mut ticker = Ticker::every(Duration::from_millis(10));
@@ -71,50 +81,226 @@ async fn foc_100hz_task() {
         let mut guard = FOC.lock().await;
         if let Some(state) = guard.as_mut() {
             state.foc.update_100hz();
-            state.foc.handle_command_queue();
         }
     }
 }
-
-static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => usb::InterruptHandler<USB>;
     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>, embassy_rp::dma::InterruptHandler<DMA_CH1>;
 });
 
+async fn write_usb_bytes<'d>(
+    class: &mut CdcAcmClass<'d, usb::Driver<'d, USB>>,
+    data: &[u8],
+) -> Result<(), EndpointError> {
+    for chunk in data.chunks(64) {
+        class.write_packet(chunk).await?;
+    }
+    if data.len().is_multiple_of(64) {
+        class.write_packet(&[]).await?;
+    }
+    Ok(())
+}
+
+async fn run_calibrate_and_save() -> DeviceResponse {
+    // 1. Start open-loop calibration
+    {
+        let mut guard = FOC.lock().await;
+        let Some(state) = guard.as_mut() else {
+            return DeviceResponse::Err(CmdError::NotReady);
+        };
+        state.foc.set_enabled(true);
+        state.foc.set_foc_mode(EFocMode::Calibration(None));
+        state.foc.set_target(I16F16::from_num(1));
+    }
+    log::info!("Calibration started via command");
+
+    // 2. Wait for calibration to finish (without holding FOC lock)
+    loop {
+        Timer::after_millis(20).await;
+        let guard = FOC.lock().await;
+        if guard.as_ref().is_some_and(|s| s.foc.is_idle()) {
+            break;
+        }
+    }
+    log::info!("Calibration complete");
+
+    // 3. Read electrical_offset directly and save to flash
+    let mut flash_guard = FLASH_STORE.lock().await;
+    let Some(flash) = flash_guard.as_mut() else {
+        return DeviceResponse::Err(CmdError::NotReady);
+    };
+
+    let offset = {
+        let mut guard = FOC.lock().await;
+        let Some(state) = guard.as_mut() else {
+            return DeviceResponse::Err(CmdError::NotReady);
+        };
+        let offset = state.foc.get_electrical_offset();
+        // Disable motor briefly while RP2350 XIP flash erases/writes
+        state.foc.set_enabled(false);
+        StoredConfig {
+            electrical_offset: offset,
+        }
+        .save(flash);
+        state.foc.set_enabled(true);
+        offset
+    };
+
+    let offset_rad: f32 = offset.to_num();
+    log::info!(
+        "Calibrated and saved electrical_offset: {:.4} rad",
+        offset_rad
+    );
+
+    DeviceResponse::Calibrated { offset: offset_rad }
+}
+
+async fn handle_command_line(line: &[u8]) -> DeviceResponse {
+    let cmd = match decode_command(line) {
+        Ok(c) => c,
+        Err(e) => return DeviceResponse::Err(e),
+    };
+
+    if matches!(cmd, HostCommand::CalibrateAndSave) {
+        return run_calibrate_and_save().await;
+    }
+
+    let mut guard = FOC.lock().await;
+    match guard.as_mut() {
+        Some(state) => {
+            let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
+            apply_command(&mut state.foc, cmd, errs)
+        }
+        None => DeviceResponse::Err(CmdError::NotReady),
+    }
+}
+
+/// Composite Dual USB CDC task:
+/// - `/dev/ttyACM0`: `log::info!` / `panic_persist` logger
+/// - `/dev/ttyACM1`: newline-delimited JSON command/response interface
 #[embassy_executor::task]
-async fn logger_task(driver: usb::Driver<'static, USB>) {
-    embassy_usb_logger::run!(1024, log::LevelFilter::Info, driver);
+async fn usb_task(driver: usb::Driver<'static, USB>) -> ! {
+    let mut config = UsbConfig::new(0xc0de, 0xcafe);
+    config.manufacturer = Some("Minisumo");
+    config.product = Some("RP2350 FOC Dual CDC");
+    config.max_power = 100;
+    config.max_packet_size_0 = 64;
+    // Required for composite USB devices (two CDC ACM ports on one cable)
+    config.composite_with_iads = true;
+    config.device_class = 0xEF;
+    config.device_sub_class = 0x02;
+    config.device_protocol = 0x01;
+
+    let mut config_descriptor = [0u8; 256];
+    let mut bos_descriptor = [0u8; 256];
+    let mut msos_descriptor = [0u8; 256];
+    let mut control_buf = [0u8; 64];
+
+    let mut log_state = CdcState::new();
+    let mut cmd_state = CdcState::new();
+
+    let mut builder = Builder::new(
+        driver,
+        config,
+        &mut config_descriptor,
+        &mut bos_descriptor,
+        &mut msos_descriptor,
+        &mut control_buf,
+    );
+
+    let log_class = CdcAcmClass::new(&mut builder, &mut log_state, 64);
+    let mut cmd_class = CdcAcmClass::new(&mut builder, &mut cmd_state, 64);
+
+    let mut usb_dev = builder.build();
+    let log_fut = embassy_usb_logger::with_class!(1024, log::LevelFilter::Info, log_class);
+
+    let cmd_fut = async {
+        let mut pkt_buf = [0u8; 64];
+        let mut line_buf = [0u8; 256];
+        let mut resp_buf = [0u8; 256];
+
+        loop {
+            cmd_class.wait_connection().await;
+            let mut line_len = 0usize;
+
+            loop {
+                let n = match cmd_class.read_packet(&mut pkt_buf).await {
+                    Ok(n) => n,
+                    Err(EndpointError::Disabled) => break,
+                    Err(_) => continue,
+                };
+
+                for &b in &pkt_buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if line_len > 0 {
+                            let _ = write_usb_bytes(&mut cmd_class, b"\r\n").await;
+                            let trimmed = line_buf[..line_len].trim_ascii();
+                            line_len = 0;
+                            if !trimmed.is_empty() {
+                                let resp = handle_command_line(trimmed).await;
+                                if let Some(out) = encode_response(&resp, &mut resp_buf)
+                                    && write_usb_bytes(&mut cmd_class, out).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if b == 0x08 || b == 0x7f {
+                        if line_len > 0 {
+                            line_len -= 1;
+                            if write_usb_bytes(&mut cmd_class, b"\x08 \x08").await.is_err() {
+                                break;
+                            }
+                        }
+                    } else if (0x20..=0x7e).contains(&b) {
+                        if line_len < line_buf.len() {
+                            line_buf[line_len] = b;
+                            line_len += 1;
+                            if write_usb_bytes(&mut cmd_class, &[b]).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            // Line overflow: reset and report parse error
+                            line_len = 0;
+                            if let Some(out) = encode_response(
+                                &DeviceResponse::Err(CmdError::ParseError),
+                                &mut resp_buf,
+                            ) {
+                                let _ = write_usb_bytes(&mut cmd_class, out).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    join3(usb_dev.run(), log_fut, cmd_fut).await;
+    unreachable!()
 }
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) -> ! {
-    // Ensure PLL is enabled and configured for 150 MHz
-    // let config = config::Config::new(ClockConfig::crystal(100_000_000));
-    // let p = embassy_rp::init(config);
     let p = embassy_rp::init(Default::default());
 
     // Take panic message from RAM before anything else
     let panic_msg = panic_persist::get_panic_message_utf8();
 
-    // Spawn USB logger
+    // Spawn composite Dual USB CDC (ACM0 = logger, ACM1 = JSON commands)
     let driver = usb::Driver::new(p.USB, Irqs);
-    spawner.spawn(logger_task(driver).expect("Failed to create logger task"));
+    spawner.spawn(usb_task(driver).expect("Failed to create USB task"));
 
     let mut led = Output::new(p.PIN_25, Level::Low);
     led.set_high();
 
-    // If the previus run crashed, print the panic message in loop
+    // If the previous run crashed, print the panic message in a loop
     if let Some(msg) = panic_msg {
         led.set_high();
-
         loop {
             log::error!("==== PREVIOUS CRASH RECOVERED ====\n{}", msg);
-
-            // Wait 1 second and print again.
-            // Whenever you open your terminal, you will see it.
-            embassy_time::Timer::after_secs(1).await;
+            Timer::after_secs(1).await;
             led.set_level(if led.is_set_high() {
                 Level::Low
             } else {
@@ -137,15 +323,13 @@ async fn main(spawner: Spawner) -> ! {
     );
 
     Timer::after_secs(1).await;
-
     log::info!("Setup done");
 
-    // Create foc_simple channels
-
     let mut flash = Flash::<_, Blocking, { cal_storage::FLASH_SIZE }>::new_blocking(p.FLASH);
+    let saved_cfg = StoredConfig::load(&mut flash);
 
-    let (mut cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
-    let (evt_tx, mut evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
+    let (_cmd_tx, cmd_rx) = rtic_sync::make_channel!(FocCommand, COMMAND_QUEUE_LEN);
+    let (evt_tx, _evt_rx) = rtic_sync::make_channel!(FocEvent, EVENT_QUEUE_LEN);
 
     let mut foc_pwm = FocPwm::new(motor, RpBldcMotor::PWM_TOP as u16, 0.7);
     foc_pwm.set_modulation(EModulation::SpaceVector);
@@ -153,98 +337,48 @@ async fn main(spawner: Spawner) -> ! {
     let mut foc = FocSimple::new(cmd_rx, evt_tx, foc_pwm);
     foc.set_nr_poles(7);
     foc.set_inner_loop_hz(12_500);
-    foc.set_enabled(true);
-    foc.set_foc_mode(EFocMode::Calibration(None));
-    foc.set_target(I16F16::from_num(1));
+    foc.set_velocity_limit(I16F16::from_num(25));
+
+    if let Some(cfg) = saved_cfg {
+        log::info!(
+            "Loaded electrical_offset from flash: {:.4} rad",
+            cfg.electrical_offset.to_num::<f32>()
+        );
+        foc.set_foc_mode(EFocMode::Calibration(Some(CalParams::new(
+            EDir::Cw,
+            cfg.electrical_offset,
+        ))));
+        foc.set_enabled(true);
+    } else {
+        log::info!("No saved config in flash. Send \"CalibrateAndSave\" on /dev/ttyACM1.");
+    }
 
     *FOC.lock().await = Some(FocState { foc, encoder });
+    *FLASH_STORE.lock().await = Some(flash);
+
     spawner.spawn(foc_loop_task().unwrap());
     spawner.spawn(foc_100hz_task().unwrap());
 
-    // Waiting calibration finish
-    loop {
-        Timer::after_millis(20).await;
-        let guard = FOC.lock().await;
-        if guard.as_ref().is_some_and(|s| s.foc.is_idle()) {
-            break;
-        }
-    }
-    log::info!("Calibration complete");
-
-    // Read calibrated electrical_offset from register 0x4C via CDNET and save to flash
-    let read_offset = FocCommand::new(&[0x00, 0x20, 6, 0x40, 5, 0, 0x4C, 1, 4]);
-    if cmd_tx.try_send(read_offset).is_ok()
-        && let Ok(evt) = evt_rx.recv().await
-    {
-        let offset_rad = f32::from_le_bytes([evt[6], evt[7], evt[8], evt[9]]);
-        log::info!("Calibrated electrical_offset: {:.4} rad", offset_rad);
-
-        let mut guard = FOC.lock().await;
-        if let Some(state) = guard.as_mut() {
-            state.foc.set_enabled(false);
-            Config {
-                electrical_offset: I16F16::from_num(offset_rad),
-            }
-            .save(&mut flash);
-            state.foc.set_enabled(true);
-        }
-        log::info!("Saved electrical_offset to flash");
-    }
-
-    let mut target = 0.5_f32;
-    // VELOCITY MODE
-    // let mut target = 5.0_f32;
-    {
-        let mut guard = FOC.lock().await;
-        if let Some(state) = guard.as_mut() {
-            state.foc.set_current_mode(ECurrentMode::BackEmfModel);
-            state.foc.set_back_emf_factor(I16F16::from_num(3));
-            state.foc.set_velocity_limit(I16F16::from_num(25)); // 1500 RPM set as max velocity
-            state.foc.set_foc_mode(EFocMode::Torque);
-            // state.foc.set_foc_mode(EFocMode::Velocity(true));
-            state.foc.set_target(I16F16::from_num(target));
-        }
-    }
-
-    log::info!("Everything run");
+    log::info!("Ready for JSON commands on /dev/ttyACM1");
 
     loop {
-        for _ in 0..4 {
-            {
-                let guard = FOC.lock().await;
-                if let Some(state) = guard.as_ref() {
-                    let vel: f32 = state.foc.get_velocity().to_num();
-                    let pos: f32 = state.foc.get_position_act().get_angle().to_num();
-                    let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
-                    log::info!(
-                        "Target: {:+.1} | Vel: {:.2} rev/s | Pos: {:.2} rad | EncErrs: {}",
-                        target,
-                        vel,
-                        pos,
-                        errs
-                    );
-                }
-            }
-            Timer::after_secs(1).await;
-        }
-
-        // Pause 0.5 s at zero torque before reversing direction
-        {
-            let mut guard = FOC.lock().await;
-            if let Some(state) = guard.as_mut() {
-                state.foc.set_foc_mode(EFocMode::Idle);
-            }
-        }
         Timer::after_millis(500).await;
-
-        target = -target;
-        {
-            let mut guard = FOC.lock().await;
-            if let Some(state) = guard.as_mut() {
-                state.foc.set_foc_mode(EFocMode::Torque);
-                // state.foc.set_foc_mode(EFocMode::Velocity(true));
-                state.foc.set_target(I16F16::from_num(target));
+        let (vel, pos, errs) = {
+            let guard = FOC.lock().await;
+            match guard.as_ref() {
+                Some(state) => (
+                    state.foc.get_velocity().to_num::<f32>(),
+                    state.foc.get_position_act().get_angle().to_num::<f32>(),
+                    ENC_ERRS.load(Ordering::Relaxed),
+                ),
+                None => continue,
             }
-        }
+        };
+        log::info!(
+            "Vel: {:6.2} rev/s | Pos: {:5.2} rad | EncErrs: {}",
+            vel,
+            pos,
+            errs
+        );
     }
 }
