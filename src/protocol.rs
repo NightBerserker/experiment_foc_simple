@@ -10,7 +10,6 @@ pub enum Mode {
     Torque,
     Velocity { open_loop: bool },
     Angle,
-    Calibrate,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -31,8 +30,10 @@ pub enum HostCommand {
     SetCurrentMode(CurrentMode),
     SetBackEmfFactor(f32),
     SetOffset(f32),
-    /// Runs open-loop calibration, reads the discovered offset, and saves it to flash.
-    CalibrateAndSave,
+    /// Starts open-loop calibration (runs asynchronously in the FOC loop).
+    Calibrate,
+    /// Saves the current electrical offset to flash (motor must be idle).
+    SaveConfig,
     GetStatus,
 }
 
@@ -41,19 +42,20 @@ pub enum CmdError {
     InvalidValue,
     ParseError,
     NotReady,
-    CalibrationFailed,
+    MotorBusy,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum DeviceResponse {
     Ok,
-    Calibrated {
+    Saved {
         offset: f32,
     },
     Status {
         vel: f32,
         pos: f32,
         rotations: i32,
+        offset: f32,
         enc_errs: u32,
     },
     Err(CmdError),
@@ -89,6 +91,7 @@ pub fn apply_command<D: PwmDriver>(
     foc: &mut FocSimple<D>,
     cmd: HostCommand,
     enc_errs: u32,
+    save_offset: impl FnOnce(I16F16) -> Result<(), CmdError>,
 ) -> DeviceResponse {
     match cmd {
         HostCommand::SetEnabled(enabled) => {
@@ -101,7 +104,6 @@ pub fn apply_command<D: PwmDriver>(
                 Mode::Torque => EFocMode::Torque,
                 Mode::Velocity { open_loop } => EFocMode::Velocity(open_loop),
                 Mode::Angle => EFocMode::Angle(false),
-                Mode::Calibrate => EFocMode::Calibration(None),
             };
             foc.set_foc_mode(foc_mode);
             DeviceResponse::Ok
@@ -151,11 +153,32 @@ pub fn apply_command<D: PwmDriver>(
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::CalibrateAndSave => DeviceResponse::Err(CmdError::InvalidValue),
+        HostCommand::Calibrate => {
+            foc.set_enabled(true);
+            foc.set_foc_mode(EFocMode::Calibration(None));
+            foc.set_target(I16F16::from_num(1));
+            DeviceResponse::Ok
+        }
+        HostCommand::SaveConfig => {
+            if !foc.is_idle() {
+                return DeviceResponse::Err(CmdError::MotorBusy);
+            }
+            let offset = foc.get_electrical_offset();
+            foc.set_enabled(false);
+            let res = save_offset(offset);
+            foc.set_enabled(true);
+            match res {
+                Ok(()) => DeviceResponse::Saved {
+                    offset: offset.to_num(),
+                },
+                Err(e) => DeviceResponse::Err(e),
+            }
+        }
         HostCommand::GetStatus => DeviceResponse::Status {
             vel: foc.get_velocity().to_num(),
             pos: foc.get_position_act().get_angle().to_num(),
             rotations: foc.get_position_act().get_rotations(),
+            offset: foc.get_electrical_offset().to_num(),
             enc_errs,
         },
     }

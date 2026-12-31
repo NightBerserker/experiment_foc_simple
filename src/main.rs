@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use defmt_rtt as _;
 use embassy_executor::Spawner;
@@ -28,7 +28,7 @@ use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
 use crate::cal_storage::Config as StoredConfig;
 use crate::encoder::SpiEncoder;
 use crate::protocol::{
-    CmdError, DeviceResponse, HostCommand, apply_command, decode_command, encode_response,
+    CmdError, DeviceResponse, HostCommand, Mode, apply_command, decode_command, encode_response,
 };
 
 mod bldc_motor;
@@ -47,6 +47,7 @@ static FLASH_STORE: Mutex<
     Option<Flash<'static, FLASH, Blocking, { cal_storage::FLASH_SIZE }>>,
 > = Mutex::new(None);
 static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
+static STREAM_TELEMETRY: AtomicBool = AtomicBool::new(false);
 
 // Loop task that periodically reads the angle and updates PWM
 #[embassy_executor::task]
@@ -103,78 +104,47 @@ async fn write_usb_bytes<'d>(
     Ok(())
 }
 
-async fn run_calibrate_and_save() -> DeviceResponse {
-    // 1. Start open-loop calibration
-    {
-        let mut guard = FOC.lock().await;
-        let Some(state) = guard.as_mut() else {
-            return DeviceResponse::Err(CmdError::NotReady);
-        };
-        state.foc.set_enabled(true);
-        state.foc.set_foc_mode(EFocMode::Calibration(None));
-        state.foc.set_target(I16F16::from_num(1));
-    }
-    log::info!("Calibration started via command");
-
-    // 2. Wait for calibration to finish (without holding FOC lock)
-    loop {
-        Timer::after_millis(20).await;
-        let guard = FOC.lock().await;
-        if guard.as_ref().is_some_and(|s| s.foc.is_idle()) {
-            break;
-        }
-    }
-    log::info!("Calibration complete");
-
-    // 3. Read electrical_offset directly and save to flash
-    let mut flash_guard = FLASH_STORE.lock().await;
-    let Some(flash) = flash_guard.as_mut() else {
-        return DeviceResponse::Err(CmdError::NotReady);
-    };
-
-    let offset = {
-        let mut guard = FOC.lock().await;
-        let Some(state) = guard.as_mut() else {
-            return DeviceResponse::Err(CmdError::NotReady);
-        };
-        let offset = state.foc.get_electrical_offset();
-        // Disable motor briefly while RP2350 XIP flash erases/writes
-        state.foc.set_enabled(false);
-        StoredConfig {
-            electrical_offset: offset,
-        }
-        .save(flash);
-        state.foc.set_enabled(true);
-        offset
-    };
-
-    let offset_rad: f32 = offset.to_num();
-    log::info!(
-        "Calibrated and saved electrical_offset: {:.4} rad",
-        offset_rad
-    );
-
-    DeviceResponse::Calibrated { offset: offset_rad }
-}
-
 async fn handle_command_line(line: &[u8]) -> DeviceResponse {
     let cmd = match decode_command(line) {
         Ok(c) => c,
         Err(e) => return DeviceResponse::Err(e),
     };
 
-    if matches!(cmd, HostCommand::CalibrateAndSave) {
-        return run_calibrate_and_save().await;
+    let resp = {
+        let mut guard = FOC.lock().await;
+        let Some(state) = guard.as_mut() else {
+            return DeviceResponse::Err(CmdError::NotReady);
+        };
+
+        let mut flash_guard = FLASH_STORE.lock().await;
+        let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
+        apply_command(&mut state.foc, cmd, errs, |offset| {
+            let flash = flash_guard.as_mut().ok_or(CmdError::NotReady)?;
+            StoredConfig {
+                electrical_offset: offset,
+            }
+            .save(flash);
+            log::info!(
+                "Saved electrical_offset to flash: {:.4} rad",
+                offset.to_num::<f32>()
+            );
+            Ok(())
+        })
+    };
+
+    if !matches!(resp, DeviceResponse::Err(_)) {
+        match cmd {
+            HostCommand::SetTorque(_) | HostCommand::SetTarget(_) => {
+                STREAM_TELEMETRY.store(true, Ordering::Relaxed);
+            }
+            HostCommand::SetMode(Mode::Idle) | HostCommand::SetEnabled(false) => {
+                STREAM_TELEMETRY.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
-    let mut guard = FOC.lock().await;
-    match guard.as_mut() {
-        Some(state) => {
-            let errs = ENC_ERRS.swap(0, Ordering::Relaxed);
-            apply_command(&mut state.foc, cmd, errs)
-        }
-        None => DeviceResponse::Err(CmdError::NotReady),
-    }
+    resp
 }
 
 /// Composite Dual USB CDC task:
@@ -350,7 +320,9 @@ async fn main(spawner: Spawner) -> ! {
         ))));
         foc.set_enabled(true);
     } else {
-        log::info!("No saved config in flash. Send \"CalibrateAndSave\" on /dev/ttyACM1.");
+        log::info!(
+            "No saved config in flash. Send \"Calibrate\" then \"SaveConfig\" on /dev/ttyACM1."
+        );
     }
 
     *FOC.lock().await = Some(FocState { foc, encoder });
@@ -363,13 +335,16 @@ async fn main(spawner: Spawner) -> ! {
 
     loop {
         Timer::after_millis(500).await;
+        if !STREAM_TELEMETRY.load(Ordering::Relaxed) {
+            continue;
+        }
         let (vel, pos, errs) = {
             let guard = FOC.lock().await;
             match guard.as_ref() {
                 Some(state) => (
                     state.foc.get_velocity().to_num::<f32>(),
                     state.foc.get_position_act().get_angle().to_num::<f32>(),
-                    ENC_ERRS.load(Ordering::Relaxed),
+                    ENC_ERRS.swap(0, Ordering::Relaxed),
                 ),
                 None => continue,
             }
