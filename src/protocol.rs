@@ -21,8 +21,6 @@ pub enum CurrentMode {
 pub enum MotorCommand {
     SetEnabled(bool),
     SetMode(Mode),
-    /// Convenience command: enters Torque mode (resetting virtual target) and sets normalized torque in [-1.0, 1.0].
-    SetTorque(f32),
     SetTarget(f32),
     SetVelocityLimit(f32),
     SetCurrentMode(CurrentMode),
@@ -106,14 +104,6 @@ pub fn apply_command<D: PwmDriver>(
             foc.set_foc_mode(foc_mode);
             DeviceResponse::Ok
         }
-        MotorCommand::SetTorque(v) => match to_fixed_clamped(v, -1.0, 1.0) {
-            Ok(val) => {
-                foc.set_foc_mode(EFocMode::Torque);
-                foc.set_target(val);
-                DeviceResponse::Ok
-            }
-            Err(e) => DeviceResponse::Err(e),
-        },
         MotorCommand::SetTarget(v) => match to_fixed_clamped(v, -1000.0, 1000.0) {
             Ok(val) => {
                 foc.set_target(val);

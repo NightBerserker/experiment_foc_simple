@@ -141,7 +141,7 @@ async fn command_task() -> ! {
 
         if !matches!(resp, DeviceResponse::Err(_)) {
             match cmd {
-                MotorCommand::SetTorque(_) | MotorCommand::SetTarget(_) => {
+                MotorCommand::SetTarget(_) => {
                     STREAM_TELEMETRY.store(true, Ordering::Relaxed);
                 }
                 MotorCommand::SetMode(Mode::Idle) | MotorCommand::SetEnabled(false) => {

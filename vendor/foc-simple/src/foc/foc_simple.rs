@@ -180,7 +180,12 @@ where
     self.target = target;
     match self.foc_mode {
       EFocMode::Angle(_) => self.shaft_position_req.set_position(I48F16::from_num(target)),
+
+      // Updated to prevent wrong direction spinning
       EFocMode::Torque => {
+        if (self.target >= 0) != (target >= 0) {
+          self.shaft_position_req = self.shaft_position_act.clone();
+        }
         self.target = target.clamp(I16F16::NEG_ONE, I16F16::ONE);
       }
       _ => (),
