@@ -29,7 +29,7 @@ use crate::bldc_motor::{RpBldcMotor, wait_pwm_sync};
 use crate::cal_storage::Config as StoredConfig;
 use crate::encoder::SpiEncoder;
 use crate::protocol::{
-    CmdError, DeviceResponse, HostCommand, Mode, apply_command, decode_command, encode_response,
+    CmdError, DeviceResponse, Mode, MotorCommand, apply_command, decode_command, encode_response,
 };
 
 mod bldc_motor;
@@ -49,7 +49,7 @@ static FLASH_STORE: Mutex<
 > = Mutex::new(None);
 static ENC_ERRS: AtomicU32 = AtomicU32::new(0);
 static STREAM_TELEMETRY: AtomicBool = AtomicBool::new(false);
-static CMD_QUEUE: Channel<CriticalSectionRawMutex, HostCommand, 8> = Channel::new();
+static CMD_QUEUE: Channel<CriticalSectionRawMutex, MotorCommand, 8> = Channel::new();
 static RESP_QUEUE: Channel<CriticalSectionRawMutex, DeviceResponse, 8> = Channel::new();
 
 // Loop task that periodically reads the angle and updates PWM
@@ -117,7 +117,9 @@ async fn command_task() -> ! {
         let resp = {
             let mut guard = FOC.lock().await;
             let Some(state) = guard.as_mut() else {
-                RESP_QUEUE.send(DeviceResponse::Err(CmdError::NotReady)).await;
+                RESP_QUEUE
+                    .send(DeviceResponse::Err(CmdError::NotReady))
+                    .await;
                 continue;
             };
 
@@ -139,10 +141,10 @@ async fn command_task() -> ! {
 
         if !matches!(resp, DeviceResponse::Err(_)) {
             match cmd {
-                HostCommand::SetTorque(_) | HostCommand::SetTarget(_) => {
+                MotorCommand::SetTorque(_) | MotorCommand::SetTarget(_) => {
                     STREAM_TELEMETRY.store(true, Ordering::Relaxed);
                 }
-                HostCommand::SetMode(Mode::Idle) | HostCommand::SetEnabled(false) => {
+                MotorCommand::SetMode(Mode::Idle) | MotorCommand::SetEnabled(false) => {
                     STREAM_TELEMETRY.store(false, Ordering::Relaxed);
                 }
                 _ => {}

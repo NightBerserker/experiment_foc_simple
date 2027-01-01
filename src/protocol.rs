@@ -1,7 +1,5 @@
 use fixed::types::I16F16;
-use foc_simple::foc::{
-    CalParams, ECurrentMode, EDir, EFocMode, PwmDriver, foc_simple::FocSimple,
-};
+use foc_simple::foc::{CalParams, ECurrentMode, EDir, EFocMode, PwmDriver, foc_simple::FocSimple};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -20,7 +18,7 @@ pub enum CurrentMode {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum HostCommand {
+pub enum MotorCommand {
     SetEnabled(bool),
     SetMode(Mode),
     /// Convenience command: enters Torque mode (resetting virtual target) and sets normalized torque in [-1.0, 1.0].
@@ -69,8 +67,8 @@ fn to_fixed_clamped(val: f32, min: f32, max: f32) -> Result<I16F16, CmdError> {
 }
 
 /// Deserialize a single JSON command line (swap this function for `postcard` + CRC later).
-pub fn decode_command(line: &[u8]) -> Result<HostCommand, CmdError> {
-    serde_json_core::from_slice::<HostCommand>(line)
+pub fn decode_command(line: &[u8]) -> Result<MotorCommand, CmdError> {
+    serde_json_core::from_slice::<MotorCommand>(line)
         .map(|(cmd, _)| cmd)
         .map_err(|_| CmdError::ParseError)
 }
@@ -89,16 +87,16 @@ pub fn encode_response<'a>(resp: &DeviceResponse, buf: &'a mut [u8]) -> Option<&
 
 pub fn apply_command<D: PwmDriver>(
     foc: &mut FocSimple<D>,
-    cmd: HostCommand,
+    cmd: MotorCommand,
     enc_errs: u32,
     save_offset: impl FnOnce(I16F16) -> Result<(), CmdError>,
 ) -> DeviceResponse {
     match cmd {
-        HostCommand::SetEnabled(enabled) => {
+        MotorCommand::SetEnabled(enabled) => {
             foc.set_enabled(enabled);
             DeviceResponse::Ok
         }
-        HostCommand::SetMode(mode) => {
+        MotorCommand::SetMode(mode) => {
             let foc_mode = match mode {
                 Mode::Idle => EFocMode::Idle,
                 Mode::Torque => EFocMode::Torque,
@@ -108,7 +106,7 @@ pub fn apply_command<D: PwmDriver>(
             foc.set_foc_mode(foc_mode);
             DeviceResponse::Ok
         }
-        HostCommand::SetTorque(v) => match to_fixed_clamped(v, -1.0, 1.0) {
+        MotorCommand::SetTorque(v) => match to_fixed_clamped(v, -1.0, 1.0) {
             Ok(val) => {
                 foc.set_foc_mode(EFocMode::Torque);
                 foc.set_target(val);
@@ -116,21 +114,21 @@ pub fn apply_command<D: PwmDriver>(
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::SetTarget(v) => match to_fixed_clamped(v, -1000.0, 1000.0) {
+        MotorCommand::SetTarget(v) => match to_fixed_clamped(v, -1000.0, 1000.0) {
             Ok(val) => {
                 foc.set_target(val);
                 DeviceResponse::Ok
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::SetVelocityLimit(v) => match to_fixed_clamped(v, 0.0, 200.0) {
+        MotorCommand::SetVelocityLimit(v) => match to_fixed_clamped(v, 0.0, 200.0) {
             Ok(val) => {
                 foc.set_velocity_limit(val);
                 DeviceResponse::Ok
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::SetCurrentMode(mode) => {
+        MotorCommand::SetCurrentMode(mode) => {
             let cur = match mode {
                 CurrentMode::None => ECurrentMode::None,
                 CurrentMode::BackEmfModel => ECurrentMode::BackEmfModel,
@@ -139,27 +137,27 @@ pub fn apply_command<D: PwmDriver>(
             foc.set_current_mode(cur);
             DeviceResponse::Ok
         }
-        HostCommand::SetBackEmfFactor(v) => match to_fixed_clamped(v, 0.0, 10.0) {
+        MotorCommand::SetBackEmfFactor(v) => match to_fixed_clamped(v, 0.0, 10.0) {
             Ok(val) => {
                 foc.set_back_emf_factor(val);
                 DeviceResponse::Ok
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::SetOffset(v) => match to_fixed_clamped(v, 0.0, core::f32::consts::TAU) {
+        MotorCommand::SetOffset(v) => match to_fixed_clamped(v, 0.0, core::f32::consts::TAU) {
             Ok(val) => {
                 foc.set_foc_mode(EFocMode::Calibration(Some(CalParams::new(EDir::Cw, val))));
                 DeviceResponse::Ok
             }
             Err(e) => DeviceResponse::Err(e),
         },
-        HostCommand::Calibrate => {
+        MotorCommand::Calibrate => {
             foc.set_enabled(true);
             foc.set_foc_mode(EFocMode::Calibration(None));
             foc.set_target(I16F16::from_num(1));
             DeviceResponse::Ok
         }
-        HostCommand::SaveConfig => {
+        MotorCommand::SaveConfig => {
             if !foc.is_idle() {
                 return DeviceResponse::Err(CmdError::MotorBusy);
             }
@@ -174,7 +172,7 @@ pub fn apply_command<D: PwmDriver>(
                 Err(e) => DeviceResponse::Err(e),
             }
         }
-        HostCommand::GetStatus => DeviceResponse::Status {
+        MotorCommand::GetStatus => DeviceResponse::Status {
             vel: foc.get_velocity().to_num(),
             pos: foc.get_position_act().get_angle().to_num(),
             rotations: foc.get_position_act().get_rotations(),
